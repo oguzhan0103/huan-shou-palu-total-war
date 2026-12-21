@@ -788,7 +788,12 @@ end
 
 function UniquePalBossProviderBus:boss_spawn_policy(species_id)
     local policy = self.campaign:boss_spawn_policy(species_id)
-    if not policy.ok then return policy end
+    if not policy.ok then
+        -- Keep a rejected event request harmless even with an older campaign.
+        local rejected = copy(policy)
+        rejected.suppressNativeBossSpawn = false
+        return rejected
+    end
     local binding = self.bindings[policy.uniquePalId]
     if binding == nil or binding.worldGeneration ~= self.worldGeneration then
         return result(false, "verified-unique-pal-boss-binding-required", {
@@ -796,7 +801,7 @@ function UniquePalBossProviderBus:boss_spawn_policy(species_id)
             speciesId = species_id,
             phase = policy.phase,
             eventId = policy.eventId,
-            suppressNativeBossSpawn = true,
+            suppressNativeBossSpawn = false,
             reversibleConfigurationOnly = true,
         })
     end

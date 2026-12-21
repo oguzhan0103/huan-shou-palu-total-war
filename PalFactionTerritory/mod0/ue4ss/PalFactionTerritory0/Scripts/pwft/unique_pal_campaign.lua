@@ -1582,13 +1582,15 @@ function UniquePalCampaign:settle_ransom(input)
     }})
 end
 
+-- This policy authorizes campaign requests only. A species can also spawn
+-- independently in the world, even while its campaign window is open.
 function UniquePalCampaign:boss_spawn_policy(species_id)
     non_empty(species_id, "Pal Boss species ID")
     local unique_pal_id = self.speciesIndex[species_id]
     if unique_pal_id == nil then
-        return result(false, "non-unique-pal-boss-suppressed", {
+        return result(false, "non-event-boss-out-of-scope", {
             speciesId = species_id,
-            suppressNativeBossSpawn = true,
+            suppressNativeBossSpawn = false,
         })
     end
     local definition = self.definitions[unique_pal_id]
@@ -1606,7 +1608,7 @@ function UniquePalCampaign:boss_spawn_policy(species_id)
             phase = campaign.phase,
             eventId = campaign.eventId,
             boss = copy(definition.boss),
-            suppressNativeBossSpawn = not authorized,
+            suppressNativeBossSpawn = false,
         })
 end
 

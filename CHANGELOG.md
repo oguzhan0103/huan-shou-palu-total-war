@@ -1,5 +1,11 @@
 # Changelog
 
+## [Boss 兼容补丁 1](https://github.com/oguzhan0103/huan-shou-palu-total-war/releases/download/v1.0.5/PalFactionTerritory0-v1.0.5-v1.0.6-boss-hotfix.1.zip) · v1.0.5 和 v1.0.6-mp-test.1
+
+- v1.0.5 和 v1.0.6-mp-test.1 的唯一帕鲁模块曾在角色初始化时删除未获活动授权的 Boss，可能导致高塔空场、任务中断，或与其他模组冲突。现在初始化回调只观察，保留未绑定的 Boss 并记录 `BOSS_PRESERVED`。旧配置直接生效。
+- 活动白名单仅限制本模组的生成请求。捕获和击败只认当前开放活动的实例，同名帕鲁无法代替它结算。活动超时仍会清理本次生成的 Boss。
+- 已消失的 Boss 需由原游戏或对应模组重新生成。安装、回退和实机复测见 [Boss 兼容补丁说明](PalFactionTerritory/docs/Boss兼容补丁.md)。
+
 ## 1.0.5 - 2026-08-24
 
 - 完成 B0 势力进度侧车重启、备份恢复和跨世界隔离实机验证；完成 B1 世界 80 级

@@ -14,7 +14,9 @@
     "inlineTextAuthority": false
   },
   "bossWhitelistPolicy": {
-    "nonUniqueSpeciesSuppressed": true,
+    "scope": "event-spawn-requests-only",
+    "nonUniqueSpeciesSuppressed": false,
+    "suppressNativeBossSpawn": false,
     "uniqueSpeciesRequiresActiveOpeningWindow": true,
     "uniqueSpeciesRequiresVerifiedBinding": true,
     "directAssetDeletion": false,

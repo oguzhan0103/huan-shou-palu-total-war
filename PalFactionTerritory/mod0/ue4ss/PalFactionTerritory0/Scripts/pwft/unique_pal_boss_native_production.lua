@@ -212,10 +212,11 @@ local function same_object(first, second)
         return false
     end
     if first == second then return true end
-    local first_name = safe_full_name(first)
-    return first_name ~= "<invalid>"
-        and first_name ~= "<unreadable>"
-        and first_name == safe_full_name(second)
+    -- UE4SS can supply two wrappers for one live UObject. A name or class
+    -- match alone must never let a different Boss settle an event.
+    local address = safe_call(first, "GetAddress")
+    return type(address) == "number" and address ~= 0
+        and address == safe_call(second, "GetAddress")
 end
 
 local function individual_key(handle)
@@ -463,9 +464,6 @@ function UniquePalBossNativeProduction.create(
         logger = options.logger,
         bindingsByUniquePalId = {},
         recordsByUniquePalId = {},
-        recordsByActorName = {},
-        pendingSpawnRecords = {},
-        authorizedActorNames = {},
         spawnRetryTokenByDeliveryId = {},
         -- UE4SS may consult a delayed callback's registry reference while
         -- unwinding the shared EngineTick hook. Keep every callback strongly
@@ -488,9 +486,8 @@ function UniquePalBossNativeProduction.create(
         captureConfirmedCount = 0,
         defeatConfirmedCount = 0,
         timeoutConfirmedCount = 0,
-        suppressedBossCount = 0,
+        preservedBossCount = 0,
         allowedUniqueBossCount = 0,
-        bossSuppressionDeferredCount = 0,
         suppressionProbeCount = 0,
         suppressionProbePassCount = 0,
         cleanupCount = 0,
@@ -766,10 +763,8 @@ function UniquePalBossNativeProduction:_spawn_record(record)
         return result(false, context_error, { retryable = true })
     end
     local binding = record.binding
-    -- Authorize this exact request before calling SpawnNPCForServer.  The
-    -- character-ready callback can run synchronously inside that call, so a
-    -- later allow-list update would race and delete the Mod's own Boss.
-    self.pendingSpawnRecords[record.requestId] = record
+    -- OnInitializedCharacter can run inside SpawnNPCForServer. Only its
+    -- returned handle can establish ownership, never an early class match.
     local handle, spawn_error
     if type(self.adapters.spawnBoss) == "function" then
         local ok, value, error_value = pcall(
@@ -808,7 +803,6 @@ function UniquePalBossNativeProduction:_spawn_record(record)
         )
     end
     if not is_valid_object(handle) then
-        self.pendingSpawnRecords[record.requestId] = nil
         return result(false,
             "native-unique-pal-boss-spawn-not-accepted:"
                 .. tostring(spawn_error), {
@@ -915,10 +909,9 @@ function UniquePalBossNativeProduction:_apply_balance(record, actor)
 end
 
 function UniquePalBossNativeProduction:_resolve_spawn(record)
-    if record.worldGeneration ~= self.worldGeneration
-        or record.status == "captured"
-        or record.status == "defeated"
-        or record.status == "cleaned" then
+    if not self.active or record.worldGeneration ~= self.worldGeneration
+        or self.recordsByUniquePalId[record.binding.uniquePalId] ~= record
+        or record.status ~= "spawn-accepted" then
         return result(false, "native-unique-pal-boss-record-stale")
     end
     local actor, actor_error
@@ -952,9 +945,8 @@ function UniquePalBossNativeProduction:_resolve_spawn(record)
     ) == nil then
         self.rejectionCount = self.rejectionCount + 1
         self.lastError = "native-unique-pal-boss-class-mismatch"
-        safe_call(actor, "K2_DestroyActor")
-        self.pendingSpawnRecords[record.requestId] = nil
-        self.authorizedActorNames[actor_name] = nil
+        -- An unexpected actor must not be modified, even on later unload.
+        record.handle = nil
         record.status = "rejected"
         return result(false, self.lastError, {
             actorName = actor_name,
@@ -965,23 +957,18 @@ function UniquePalBossNativeProduction:_resolve_spawn(record)
     if not applied then
         self.lastError = balance_reason
         safe_call(actor, "K2_DestroyActor")
-        self.pendingSpawnRecords[record.requestId] = nil
-        self.authorizedActorNames[actor_name] = nil
+        record.handle = nil
         record.status = "rejected"
         return result(false, balance_reason)
     end
     local native_key = individual_key(record.handle)
     record.actor = actor
-    record.actorName = actor_name
     record.actorBindingId = table.concat({
         "pwft.actor",
         record.binding.uniquePalId,
         tostring(native_key or record.payload.eventId),
     }, ".")
     record.status = "spawn-resolved"
-    self.pendingSpawnRecords[record.requestId] = nil
-    self.authorizedActorNames[actor_name] = record.binding.uniquePalId
-    self.recordsByActorName[actor_name] = record
     local logical_tick = self:_campaign_tick()
     local confirmed = self.bus:confirm_spawn(
         self:_callback(record, "spawn", logical_tick)
@@ -1023,7 +1010,8 @@ function UniquePalBossNativeProduction:_resolve_spawn(record)
     else
         self.lastError = confirmed.reason
         safe_call(actor, "K2_DestroyActor")
-        self.authorizedActorNames[actor_name] = nil
+        record.actor = nil
+        record.handle = nil
         record.status = "rejected"
     end
     return confirmed
@@ -1051,25 +1039,29 @@ function UniquePalBossNativeProduction:_queue_spawn_resolution(record)
 end
 
 function UniquePalBossNativeProduction:_cleanup_record(record, source)
-    if record == nil or record.status == "cleaned"
+    if record == nil or record.worldGeneration ~= self.worldGeneration
+        or self.recordsByUniquePalId[record.binding.uniquePalId] ~= record
+        or record.status == "cleaned" or record.status == "rejected"
         or record.status == "captured"
         or record.status == "defeated" then
         return false
     end
     local actor = record.actor
-    if not is_valid_object(actor) and is_valid_object(record.handle) then
+    -- Only an unresolved request may consult its original handle. Never
+    -- substitute a new actor for a resolved instance that has gone away.
+    if record.status == "spawn-accepted" and is_valid_object(record.handle) then
         actor = safe_call(record.handle, "TryGetIndividualActor")
+        if not string.find(safe_full_name(actor),
+                record.binding.expectedActorClassToken, 1, true) then
+            actor = nil
+        end
     end
     local destroyed = false
-    if is_valid_object(actor) then
+    -- The campaign can deliver close synchronously inside the native
+    -- capture/death hook, before observe_capture/death returns.
+    if source ~= "unique-pal-captured-by-player"
+        and source ~= "unique-pal-boss-defeated" and is_valid_object(actor) then
         destroyed = safe_invoke(actor, "K2_DestroyActor")
-    end
-    if record.actorName ~= nil then
-        self.recordsByActorName[record.actorName] = nil
-        self.authorizedActorNames[record.actorName] = nil
-    end
-    if record.requestId ~= nil then
-        self.pendingSpawnRecords[record.requestId] = nil
     end
     if self.strategicWorldNativeProduction ~= nil then
         pcall(
@@ -1230,14 +1222,11 @@ function UniquePalBossNativeProduction:_handle_delivery(payload, context)
 end
 
 function UniquePalBossNativeProduction:_record_for_actor(actor)
-    if not is_valid_object(actor) then return nil end
-    local name = safe_full_name(actor)
-    local direct = self.recordsByActorName[name]
-    if direct ~= nil and same_object(direct.actor, actor) then
-        return direct
-    end
+    if not self.active or not is_valid_object(actor) then return nil end
     for _, record in pairs(self.recordsByUniquePalId) do
-        if same_object(record.actor, actor) then return record end
+        if record.worldGeneration == self.worldGeneration
+            and record.status == "open"
+            and same_object(record.actor, actor) then return record end
     end
     return nil
 end
@@ -1263,10 +1252,6 @@ function UniquePalBossNativeProduction:observe_capture(actor)
         record.status = "captured"
         record.actor = nil
         record.handle = nil
-        if record.actorName ~= nil then
-            self.recordsByActorName[record.actorName] = nil
-            self.authorizedActorNames[record.actorName] = nil
-        end
         self.captureConfirmedCount =
             self.captureConfirmedCount + 1
         self:_notify(string.format(
@@ -1306,10 +1291,6 @@ function UniquePalBossNativeProduction:observe_death(actor)
         record.status = "defeated"
         record.actor = nil
         record.handle = nil
-        if record.actorName ~= nil then
-            self.recordsByActorName[record.actorName] = nil
-            self.authorizedActorNames[record.actorName] = nil
-        end
         self.defeatConfirmedCount = self.defeatConfirmedCount + 1
         self:_notify(string.format(
             "唯一帕鲁【%s】已被击败，但归属没有转移。",
@@ -1327,111 +1308,53 @@ function UniquePalBossNativeProduction:observe_death(actor)
     return confirmed
 end
 
-function UniquePalBossNativeProduction:_pending_authorization(
-    actor,
-    character_id
-)
-    local actor_name = safe_full_name(actor)
-    local authorized = self.authorizedActorNames[actor_name]
-    if authorized ~= nil then return authorized, "recorded-actor" end
-    for _, record in pairs(self.pendingSpawnRecords) do
-        local binding = record.binding
-        if binding ~= nil
-            and string.find(
-                actor_name,
-                binding.expectedActorClassToken,
-                1,
-                true
-            ) ~= nil then
-            self.authorizedActorNames[actor_name] = binding.uniquePalId
-            record.pendingActorName = actor_name
-            return binding.uniquePalId,
-                "pending-exact-request-class-authorized"
-        end
-    end
-    for unique_pal_id, record in pairs(self.recordsByUniquePalId) do
-        if record.status ~= "cleaned"
-            and record.status ~= "captured"
-            and record.status ~= "defeated"
-            and same_object(record.actor, actor) then
-            self.authorizedActorNames[actor_name] = unique_pal_id
-            return unique_pal_id, "resolved-exact-record"
-        end
-    end
-    return nil, "not-authorized"
-end
-
+-- This hook fires for every character in the world, including other mods.
+-- It is diagnostic only. An incomplete callback needs no delayed actor
+-- reference: our own spawns are resolved separately from their handles.
 function UniquePalBossNativeProduction:observe_initialized_character(
     actor,
-    hinted_component,
-    attempt
+    hinted_component
 )
-    attempt = tonumber(attempt) or 1
+    if not self.active then
+        return result(true, "boss-observer-inactive", { ignored = true })
+    end
     local character_id, _, is_boss, classification = boss_identity(
         actor,
         hinted_component
     )
-    if character_id == nil or classification == "boss-parameter-not-ready" then
-        if attempt < 3 and is_valid_object(actor) then
-            self.bossSuppressionDeferredCount =
-                self.bossSuppressionDeferredCount + 1
-            self:_schedule(attempt == 1 and 100 or 500, function()
-                self:_run(function()
-                    self:observe_initialized_character(
-                        actor,
-                        hinted_component,
-                        attempt + 1
-                    )
-                end)
-            end)
-        end
-        return result(true, "boss-suppression-inspection-deferred", {
-            ignored = true,
-            attempt = attempt,
-        })
-    end
     if is_boss ~= true then
-        return result(true, "non-boss-character-ignored", {
+        return result(true, classification == "not-pal-boss"
+                and "non-boss-character-ignored" or classification, {
             ignored = true,
             characterId = character_id,
-        })
-    end
-    local unique_pal_id, authorization = self:_pending_authorization(
-        actor,
-        character_id
-    )
-    if unique_pal_id ~= nil then
-        self.allowedUniqueBossCount = self.allowedUniqueBossCount + 1
-        self:_log(string.format(
-            "BOSS_ALLOWED uniquePal=%s character=%s actor=%s authorization=%s",
-            unique_pal_id,
-            character_id,
-            safe_full_name(actor),
-            authorization
-        ))
-        return result(true, "active-unique-pal-boss-allowed", {
-            uniquePalId = unique_pal_id,
-            characterId = character_id,
-            actorName = safe_full_name(actor),
         })
     end
     local actor_name = safe_full_name(actor)
-    local destroyed = safe_invoke(actor, "K2_DestroyActor")
-    if destroyed then
-        self.suppressedBossCount = self.suppressedBossCount + 1
+    local record = self:_record_for_actor(actor)
+    if record ~= nil then
+        self.allowedUniqueBossCount = self.allowedUniqueBossCount + 1
         self:_log(string.format(
-            "BOSS_SUPPRESSED character=%s actor=%s reason=not-active-unique-pal broadScan=false",
-            character_id,
+            "BOSS_ALLOWED uniquePal=%s character=%s actor=%s authorization=resolved-exact-record",
+            record.binding.uniquePalId,
+            tostring(character_id),
             actor_name
         ))
-        return result(true, "non-unique-pal-boss-destroyed", {
-            suppressed = true,
+        return result(true, "active-unique-pal-boss-allowed", {
+            uniquePalId = record.binding.uniquePalId,
             characterId = character_id,
+            actorName = actor_name,
         })
     end
-    self.rejectionCount = self.rejectionCount + 1
-    self.lastError = "non-unique-pal-boss-destroy-failed"
-    return result(false, self.lastError, {
+
+    self.preservedBossCount = self.preservedBossCount + 1
+    self.lastPreservedActorName = actor_name
+    self:_log(string.format(
+        "BOSS_PRESERVED character=%s actor=%s reason=no-confirmed-event-binding",
+        tostring(character_id),
+        actor_name
+    ))
+    return result(true, "non-event-boss-preserved", {
+        preserved = true,
         characterId = character_id,
         actorName = actor_name,
     })
@@ -1497,67 +1420,21 @@ function UniquePalBossNativeProduction:weaken_active(unique_pal_id)
     })
 end
 
-function UniquePalBossNativeProduction:spawn_suppression_probe(character_id)
-    character_id = require_text(character_id, "suppression probe character ID")
-    local context, context_error = self:_resolve_context()
-    if context == nil then return result(false, context_error) end
-    local location = context.location
-    local handle, spawn_error = safe_call(
-        context.manager,
-        "SpawnNPCForServer",
-        {
-            ControllerClass = context.controllerClass,
-            CharacterID = make_name(self.adapters, character_id),
-            Level = 1,
-            Location = {
-                X = (tonumber(safe_property(location, "X")) or 0) + 900,
-                Y = (tonumber(safe_property(location, "Y")) or 0) + 500,
-                Z = (tonumber(safe_property(location, "Z")) or 0) + 80,
-            },
-            Yaw = 0,
-            Squad = nil,
-        },
-        nil
-    )
-    if not is_valid_object(handle) then
-        return result(false, "boss-suppression-probe-spawn-failed:" .. tostring(spawn_error))
-    end
+-- Retain the F3 entry point for released runtimes. Report observations in
+-- this world without spawning a disposable Boss or testing for its death.
+function UniquePalBossNativeProduction:spawn_suppression_probe()
     self.suppressionProbeCount = self.suppressionProbeCount + 1
-    local suppressed_before = self.suppressedBossCount
-    local completed = false
-    for index, delay_ms in ipairs(self.spawnResolveDelaysMs) do
-        self:_schedule(delay_ms, function()
-            self:_run(function()
-                if completed then return end
-                local actor = safe_call(handle, "TryGetIndividualActor")
-                local observed = nil
-                if is_valid_object(actor) then
-                    observed = self:observe_initialized_character(actor)
-                end
-                local valid_after = is_valid_object(actor)
-                local passed = not valid_after
-                    and self.suppressedBossCount > suppressed_before
-                if passed then
-                    completed = true
-                    self.suppressionProbePassCount =
-                        self.suppressionProbePassCount + 1
-                end
-                self:_log(string.format(
-                    "BOSS_SUPPRESSION_PROBE character=%s attempt=%d ok=%s reason=%s actorValidAfter=%s suppressedDelta=%d broadScan=false",
-                    character_id,
-                    index,
-                    tostring(passed),
-                    tostring(observed and observed.reason or "actor-unavailable"),
-                    tostring(valid_after),
-                    self.suppressedBossCount - suppressed_before
-                ))
-            end)
-        end)
+    local observed = self.active and self.lastPreservedActorName ~= nil
+    if observed then
+        self.suppressionProbePassCount = self.suppressionProbePassCount + 1
     end
-    return result(true, "boss-suppression-probe-requested", {
-        characterId = character_id,
-        qaOnly = true,
-    })
+    self:_log(string.format(
+        "BOSS_PRESERVATION_REPORT observed=%s lastActor=%s readOnly=true",
+        tostring(observed),
+        tostring(self.lastPreservedActorName)
+    ))
+    return result(observed, observed and "boss-preservation-observed"
+        or "boss-preservation-not-yet-observed", { qaOnly = true })
 end
 
 function UniquePalBossNativeProduction:_register_hooks()
@@ -1633,7 +1510,7 @@ function UniquePalBossNativeProduction:_register_hooks()
     end
     self.hooksRegistered = capture_ok and death_ok and ready_ok
     self:_log(string.format(
-        "HOOK_REGISTRATION capture=%s death=%s bossSuppression=%s",
+        "HOOK_REGISTRATION capture=%s death=%s bossObserver=%s preserveNonEventNativeBosses=true",
         tostring(capture_ok),
         tostring(death_ok),
         tostring(ready_ok)
@@ -1644,7 +1521,7 @@ function UniquePalBossNativeProduction:_register_hooks()
             or "native-unique-pal-boss-hook-registration-incomplete", {
         captureReady = capture_ok,
         deathReady = death_ok,
-        bossSuppressionReady = ready_ok,
+        bossObserverReady = ready_ok,
     })
 end
 
@@ -1676,9 +1553,7 @@ function UniquePalBossNativeProduction:activate(definitions)
     self.schedulerGeneration = self.schedulerGeneration + 1
     self.bindingsByUniquePalId = {}
     self.recordsByUniquePalId = {}
-    self.recordsByActorName = {}
-    self.pendingSpawnRecords = {}
-    self.authorizedActorNames = {}
+    self.lastPreservedActorName = nil
     self.spawnRetryTokenByDeliveryId = {}
     -- The bus may retry a restored activation-pending delivery while each
     -- binding is registered. Mark the provider active before registration so
@@ -1946,9 +1821,7 @@ function UniquePalBossNativeProduction:unbind_world(reason)
         end
     end
     self.recordsByUniquePalId = {}
-    self.recordsByActorName = {}
-    self.pendingSpawnRecords = {}
-    self.authorizedActorNames = {}
+    self.lastPreservedActorName = nil
     self.bindingsByUniquePalId = {}
     self.spawnRetryTokenByDeliveryId = {}
     if self.strategicWorldNativeProduction ~= nil then
@@ -1968,6 +1841,7 @@ function UniquePalBossNativeProduction:status()
     local active_records = 0
     for _, record in pairs(self.recordsByUniquePalId) do
         if record.status ~= "cleaned"
+            and record.status ~= "rejected"
             and record.status ~= "captured"
             and record.status ~= "defeated" then
             active_records = active_records + 1
@@ -2003,9 +1877,11 @@ function UniquePalBossNativeProduction:status()
         captureConfirmedCount = self.captureConfirmedCount,
         defeatConfirmedCount = self.defeatConfirmedCount,
         timeoutConfirmedCount = self.timeoutConfirmedCount,
-        suppressedBossCount = self.suppressedBossCount,
+        -- Existing v1.0.5/6 QA log format still consumes these counters.
+        suppressedBossCount = 0,
+        preservedBossCount = self.preservedBossCount,
         allowedUniqueBossCount = self.allowedUniqueBossCount,
-        bossSuppressionDeferredCount = self.bossSuppressionDeferredCount,
+        bossSuppressionDeferredCount = 0,
         suppressionProbeCount = self.suppressionProbeCount,
         suppressionProbePassCount = self.suppressionProbePassCount,
         cleanupCount = self.cleanupCount,
@@ -2014,8 +1890,9 @@ function UniquePalBossNativeProduction:status()
         rejectionCount = self.rejectionCount,
         lastError = self.lastError,
         nativeSpawnRoute = "PalNPCManager.SpawnNPCForServer",
-        nativeBossSuppressionRoute = CHARACTER_READY_HOOK,
-        onlyActiveUniqueBossesAllowed = true,
+        nativeBossObservationRoute = CHARACTER_READY_HOOK,
+        preserveNonEventNativeBosses = true,
+        onlyActiveUniqueBossesAllowed = false,
         exactActorCallbacks = true,
         broadActorScan = false,
         storyContentIncluded = false,
