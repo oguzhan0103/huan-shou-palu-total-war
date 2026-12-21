@@ -1,5 +1,8 @@
 # 幻兽帕鲁全面战争
 
+> **进塔见不到塔主，或野外、任务和其他模组的 Boss 消失？** v1.0.5 正式版和 v1.0.6-mp-test.1 联机预览版请安装同一份 [Boss 兼容补丁 1](https://github.com/oguzhan0103/huan-shou-palu-total-war/releases/download/v1.0.5/PalFactionTerritory0-v1.0.5-v1.0.6-boss-hotfix.1.zip)。
+> 已安装的玩家只需覆盖三个脚本。新玩家请先安装对应版本的完整包，再打补丁。联机请优先更新主机或专用服。[安装、验证与回退说明](PalFactionTerritory/docs/Boss兼容补丁.md)
+
 《幻兽帕鲁全面战争》是一个非商业、社区驱动的 Mod 项目。本次版本是
 **v1.0.5 source-only 开源机制基座**。它把玩法
 规则、运行时代码、内容包接口和测试交给社区，但不把剧情文本或详细世界设定写死

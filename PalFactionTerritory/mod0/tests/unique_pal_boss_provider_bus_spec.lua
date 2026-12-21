@@ -197,10 +197,12 @@ unverified.verification = {
 assert(bus:bind(unverified).reason == "invalid-unique-pal-boss-binding")
 assert(bus:bind(existing_binding).ok)
 
-assert(bus:boss_spawn_policy("NotWhitelistedSpecies").reason
-    == "non-unique-pal-boss-suppressed")
-assert(bus:boss_spawn_policy("SheepBall").reason
-    == "unique-pal-boss-window-closed")
+local external = bus:boss_spawn_policy("NotWhitelistedSpecies")
+assert(not external.ok and external.reason == "non-event-boss-out-of-scope")
+assert(external.suppressNativeBossSpawn == false)
+local closed = bus:boss_spawn_policy("SheepBall")
+assert(not closed.ok and closed.reason == "unique-pal-boss-window-closed")
+assert(closed.suppressNativeBossSpawn == false)
 
 local opening = campaign:schedule_next(
     "spec.unique-pal.native.existing",
@@ -220,8 +222,17 @@ assert(campaign:campaign_status(
 ).phase == "activation-pending")
 local authorized = bus:boss_spawn_policy("SheepBall")
 assert(authorized.ok and authorized.nativeRoute == "native-existing")
+assert(authorized.suppressNativeBossSpawn == false)
 assert(authorized.balance.profileId == "raid-slab")
 assert(authorized.balance.captureAllowed == true)
+
+-- Restoring the active request without its runtime binding must reject the
+-- request while leaving any independently spawned SheepBall alone.
+local _, _, _, unbound_bus = create_runtime(progression:export_snapshot())
+local unbound = unbound_bus:boss_spawn_policy("SheepBall")
+assert(not unbound.ok and unbound.reason
+    == "verified-unique-pal-boss-binding-required")
+assert(unbound.suppressNativeBossSpawn == false)
 
 local generation = bus:status().worldGeneration
 local function callback(callback_id, unique_pal_id, event_id, binding,

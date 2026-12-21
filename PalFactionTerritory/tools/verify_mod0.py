@@ -486,6 +486,11 @@ def main() -> int:
             / "faction-consequence-native-damage-build24370881.json"
         ).read_text(encoding="utf-8")
     )
+    campaign_boss_policy = json.loads(
+        (PROJECT_ROOT / "contracts" / "unique_pal_campaign.v1.json").read_text(
+            encoding="utf-8"
+        )
+    )["bossPolicy"]
     unique_pal_boss_provider = json.loads(
         (PROJECT_ROOT / "contracts" / "unique_pal_boss_provider.v1.json").read_text(
             encoding="utf-8"
@@ -577,14 +582,20 @@ def main() -> int:
         == "PWFT_UNIQUE_PAL_BOSS_PROVIDER_BUS_V1",
         "P1 unique-Pal Boss provider contract is missing",
     )
+    provider_boss_policy = unique_pal_boss_provider["bossWhitelistPolicy"]
     require(
-        unique_pal_boss_provider["bossWhitelistPolicy"]["nonUniqueSpeciesSuppressed"]
-        is True
+        all(
+            policy["scope"] == "event-spawn-requests-only"
+            and policy["suppressNativeBossSpawn"] is False
+            for policy in (campaign_boss_policy, provider_boss_policy)
+        )
+        and campaign_boss_policy["nonUniquePalBossesSuppressed"] is False
+        and provider_boss_policy["nonUniqueSpeciesSuppressed"] is False
         and unique_pal_boss_provider["bindingPolicy"][
             "unknownSpeciesActorOrSlotFailsClosed"
         ]
         is True,
-        "P1 Boss whitelist and verified binding policy must fail closed",
+        "Boss binding requirements must apply only to event spawn requests",
     )
     require(
         unique_pal_boss_provider["raidSlabBalancePolicy"][
