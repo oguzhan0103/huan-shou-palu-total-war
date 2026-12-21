@@ -5,8 +5,10 @@
   "contentStatus": "mechanics_only_player_content_required",
   "storyContentIncluded": false,
   "bossPolicy": {
+    "scope": "event-spawn-requests-only",
     "palBossWhitelistOnly": true,
-    "nonUniquePalBossesSuppressed": true,
+    "nonUniquePalBossesSuppressed": false,
+    "suppressNativeBossSpawn": false,
     "nativeBossPreferred": true,
     "replacementBossSlotAllowed": true,
     "requiredStrengthProfile": "raid-slab",

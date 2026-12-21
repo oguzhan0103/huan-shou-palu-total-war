@@ -155,14 +155,15 @@ assert(campaign.capabilities.authoritativeBossDefeat)
 assert(campaign.capabilities.nativeBossMutation == false)
 assert(campaign.capabilities.PalworldSaveMutation == false)
 
--- The whitelist suppresses every other Pal Boss, while a unique Pal is still
--- unavailable until its deterministic opening window reaches `open`.
+-- Only the campaign's own requests are gated. External spawns remain safe
+-- even if the species is on the campaign list and its window has closed.
 local non_unique = campaign:boss_spawn_policy("SomeOtherBossPal")
 assert(not non_unique.ok)
-assert(non_unique.reason == "non-unique-pal-boss-suppressed")
-assert(non_unique.suppressNativeBossSpawn == true)
+assert(non_unique.reason == "non-event-boss-out-of-scope")
+assert(non_unique.suppressNativeBossSpawn == false)
 local capture_closed = campaign:boss_spawn_policy("SampleCapturePal")
 assert(not capture_closed.ok and capture_closed.phase == "closed")
+assert(capture_closed.suppressNativeBossSpawn == false)
 
 -- A one-tick deterministic schedule emits notice first, then authorizes the
 -- raid-slab-strength Boss. Only the exact native capture authority can claim
@@ -180,7 +181,8 @@ assert(notice.transitions[1].phase == "announced")
 local opened = campaign:advance(3, "advance-capture-open")
 assert(opened.ok and opened.transitions[1].phase == "activation-pending")
 assert(campaign:status().activationPendingCount == 1)
-assert(campaign:boss_spawn_policy("SampleCapturePal").ok)
+local capture_pending = campaign:boss_spawn_policy("SampleCapturePal")
+assert(capture_pending.ok and capture_pending.suppressNativeBossSpawn == false)
 local rejected_spawn = campaign:confirm_boss_spawn({
     spawnId = "spawn-capture-wrong-authority",
     uniquePalId = "sample.unique.capture",
@@ -204,6 +206,7 @@ assert(confirmed_spawn.ok and confirmed_spawn.reason
     == "unique-pal-opening-started")
 local capture_open = campaign:boss_spawn_policy("SampleCapturePal")
 assert(capture_open.ok and capture_open.boss.strengthProfile == "raid-slab")
+assert(capture_open.suppressNativeBossSpawn == false)
 local rejected_capture = campaign:capture({
     captureId = "capture-wrong-authority",
     uniquePalId = "sample.unique.capture",
@@ -222,6 +225,9 @@ local captured = campaign:capture({
 })
 assert(captured.ok and captured.reason == "unique-pal-captured-by-player")
 assert(world:unique_pal_status("sample.unique.capture").owner.kind == "player")
+local capture_owned = campaign:boss_spawn_policy("SampleCapturePal")
+assert(not capture_owned.ok and capture_owned.phase == "owned")
+assert(capture_owned.suppressNativeBossSpawn == false)
 local duplicate_capture = campaign:capture({
     captureId = "capture-authoritative-1",
     uniquePalId = "sample.unique.capture",

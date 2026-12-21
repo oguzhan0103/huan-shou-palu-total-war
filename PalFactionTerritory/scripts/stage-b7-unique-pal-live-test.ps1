@@ -331,7 +331,7 @@ $Manifest = [ordered]@{
         capture = "F11"
         weakenToOneHp = "F9"
         cycleUniquePal = "F12"
-        suppressNonUniqueBossProbe = "F3"
+        bossPreservationReport = "F3"
         joinTargetFaction = "F1"
         forceDestructionWar = "F10"
         openRansomAtNearbyHolderCounter = "F7"
@@ -348,5 +348,5 @@ $Manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath `
 
 Write-Host "PASS staged B7 final unique-Pal live matrix"
 Write-Host "Boss: F4 open, F11 capture, F6 timeout, F9 one-HP, F12 cycle"
-Write-Host "Suppression: F3; ransom: F8 funds, F1 join, F7 shop"
+Write-Host "Read-only Boss preservation report on F3. Ransom via F8 funds, F1 join, F7 shop"
 Write-Host "Formal source remains scheduler-on/QA-off; snapshot: $OutputRoot"

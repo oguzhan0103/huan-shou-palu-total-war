@@ -27,9 +27,25 @@ local function valid_object(name)
         return self.name
     end
     function object:K2_DestroyActor()
+        self.destroyCalls = (self.destroyCalls or 0) + 1
         self.destroyed = true
     end
     return object
+end
+
+local function character(name, id, flag, spawn_type, is_pal)
+    local actor = valid_object(name)
+    local individual = valid_object("Individual")
+    function individual:GetCharacterID() return id end
+    function individual:GetSpawnedCharacterType() return spawn_type end
+    local component = valid_object("Component")
+    component.IndividualParameter = individual
+    actor.CharacterParameterComponent = component
+    local static = valid_object("Static")
+    static.IsPal = is_pal ~= false
+    if flag then static[flag] = true end
+    actor.StaticCharacterParameterComponent = static
+    return actor
 end
 
 local function guid(seed)
@@ -63,6 +79,7 @@ local function create_runtime(options)
     bus = UniquePalBossProviderBus.create(campaign)
 
     local hooks = {}
+    local logs = {}
     local notifications = {}
     local spawn_count = 0
     local actors = {}
@@ -87,6 +104,7 @@ local function create_runtime(options)
             playerId = "local-player",
         },
         {
+            logger = function(message) logs[#logs + 1] = message end,
             adapters = {
                 registerHook = function(path, first, second)
                     hooks[path] = { first = first, second = second }
@@ -195,6 +213,7 @@ local function create_runtime(options)
         bus = bus,
         service = service,
         hooks = hooks,
+        logs = logs,
         notifications = notifications,
         actors = actors,
         handles = handles,
@@ -214,15 +233,69 @@ local function create_runtime(options)
     }
 end
 
+-- Exercise the server callback with no new configuration fields.
+local outside = create_runtime()
+local ready_hook = outside.hooks[
+    "/Script/Pal.PalCharacterParameterComponent:OnInitializedCharacter"
+].first
+local outsiders = {
+    character("BP_ElecPanda_Gym_C Tower", "GYM_ElecPanda", "IsTowerBoss_Database"),
+    character("BP_SheepBall_BOSS_C Wild", "BOSS_SheepBall", "IsBoss_Database"),
+    character("BP_Quest_C Quest", "QuestBoss", nil, 7),
+    character("BP_OtherMod_C DigimonFixture", "ModBoss", nil, 2),
+    character("BP_Raid_C Raid", "Raid", "IsRaidBoss_Database"),
+    character("BP_Predator_C Predator", "Predator", "IsPredatorBoss_Database"),
+    character("BP_Unknown_C", nil, "IsBoss_Database"),
+}
+-- All five event species can independently spawn outside the campaign.
+for _, binding in ipairs(native_bindings.bindings) do
+    table.insert(outsiders, character(
+        binding.expectedActorClassKey .. " External",
+        binding.bossCharacterId, "IsBoss_Database"
+    ))
+end
+for _, actor in ipairs(outsiders) do
+    ready_hook(actor.CharacterParameterComponent, actor)
+    assert(not actor.destroyCalls, "destroyed external Boss: " .. actor.name)
+    assert(not outside.service:observe_capture(actor).ok)
+    assert(not outside.service:observe_death(actor).ok)
+end
+local outside_status = outside.service:status()
+assert(outside_status.preservedBossCount == #outsiders)
+assert(outside_status.suppressedBossCount == 0)
+assert(outside_status.activeRecordCount == 0)
+assert(outside_status.onlyActiveUniqueBossesAllowed == false)
+assert(table.concat(outside.logs, "\n"):match("BOSS_PRESERVED [^\n]*BP_ElecPanda_Gym_C"))
+for _, actor in ipairs({
+    character("Ordinary", "SheepBall", nil, 1),
+    character("NPC", "NPC", "IsBoss_Database", 2, false),
+    character("Player", "Player", nil, 7, false),
+    valid_object("ParametersNotReady"),
+}) do
+    ready_hook(actor.CharacterParameterComponent, actor)
+    assert(not actor.destroyCalls)
+end
+assert(outside.service:status().preservedBossCount == #outsiders)
+assert(outside.service:unbind_world("outside-test").ok)
+ready_hook(outsiders[1].CharacterParameterComponent, outsiders[1])
+assert(outside.service:status().preservedBossCount == #outsiders)
+for _, actor in ipairs(outsiders) do assert(not actor.destroyCalls) end
+
 local synchronous_runtime = create_runtime({
     synchronousInitializeOnSpawn = true,
 })
 assert(synchronous_runtime.service:force_open(
     "pwft.unique.anubis"
 ).ok)
-local synchronous_allowed =
+local synchronous_observation =
     synchronous_runtime:synchronousInitializationResult()
-assert(synchronous_allowed.uniquePalId == "pwft.unique.anubis")
+-- SpawnNPCForServer has not returned a handle yet. The early observation
+-- must neither assume ownership nor kill the pending Boss.
+assert(synchronous_observation.preserved and not synchronous_observation.uniquePalId)
+assert(synchronous_runtime.service:status().spawnConfirmedCount == 1)
+local anubis = synchronous_runtime.actors["pwft.unique.anubis"]
+local resolved = synchronous_runtime.service:observe_initialized_character(anubis)
+assert(resolved.uniquePalId == "pwft.unique.anubis")
 assert(synchronous_runtime.service:status().allowedUniqueBossCount == 1)
 
 local capture_runtime = create_runtime()
@@ -240,8 +313,7 @@ assert(capture_service:status().hooksRegistered == true)
 assert(capture_service:status().hookCount == 3)
 assert(capture_runtime.bus:status().activeBindingCount == 5)
 assert(capture_runtime.bus:boss_spawn_policy("Anubis").ok)
-assert(capture_runtime.bus:boss_spawn_policy("SheepBall").reason
-    == "non-unique-pal-boss-suppressed")
+assert(capture_runtime.bus:boss_spawn_policy("SheepBall").suppressNativeBossSpawn == false)
 local captured = capture_service:capture_active(
     "pwft.unique.anubis"
 )
@@ -251,6 +323,7 @@ assert(capture_runtime.world:unique_pal_status(
     "pwft.unique.anubis"
 ).owner.kind == "player")
 assert(capture_service:status().captureConfirmedCount == 1)
+assert(not capture_runtime.actors["pwft.unique.anubis"].destroyCalls)
 
 local defeat_runtime = create_runtime()
 assert(defeat_runtime.service:force_open(
@@ -269,30 +342,57 @@ assert(defeat_runtime.world:unique_pal_status(
     "pwft.unique.anubis"
 ).owner.kind == "wild")
 assert(defeat_runtime.service:status().defeatConfirmedCount == 1)
+assert(not defeat_runtime.actors["pwft.unique.anubis"].destroyCalls)
 
--- The production initializer gate destroys a Pal Boss that is not the exact
--- actor from an active unique-Pal request. Ordinary Pals remain untouched.
-local suppressed_actor = valid_object(
-    "/Game/Pal/BP_SheepBall_BOSS.BP_SheepBall_BOSS_C Actor"
-)
-local suppressed_individual = valid_object("SheepBallIndividual")
-function suppressed_individual:GetCharacterID() return "BOSS_SheepBall" end
-function suppressed_individual:GetSpawnedCharacterType() return 2 end
-local suppressed_component = valid_object("SheepBallComponent")
-suppressed_component.IndividualParameter = suppressed_individual
-suppressed_actor.CharacterParameterComponent = suppressed_component
-suppressed_actor.StaticCharacterParameterComponent = valid_object(
-    "SheepBallStatic"
-)
-suppressed_actor.StaticCharacterParameterComponent.IsPal = true
-suppressed_actor.StaticCharacterParameterComponent.IsBoss_Database = true
-local suppression = defeat_runtime.service:observe_initialized_character(
-    suppressed_actor,
-    suppressed_component
-)
-assert(suppression.ok and suppression.suppressed == true)
-assert(suppressed_actor.destroyed == true)
-assert(defeat_runtime.service:status().suppressedBossCount == 1)
+-- Even a name collision during spawn cannot bind an external actor.
+local pending = create_runtime({ deferScheduled = true })
+local id = "pwft.unique.anubis"
+assert(pending.service:force_open(id).ok)
+local own = pending.actors[id]
+local twin = character(own.name, "Boss_Anubis", "IsBoss_Database")
+function own:GetAddress() return 123 end
+function twin:GetAddress() return 456 end
+assert(pending.service:observe_initialized_character(twin).preserved)
+pending.flushScheduled()
+assert(pending.service:observe_initialized_character(twin).preserved)
+assert(not pending.service:observe_death(twin).ok)
+assert(not pending.service:observe_capture(twin).ok)
+assert(pending.campaign:campaign_status(id).phase == "open")
+assert(pending.service:spawn_suppression_probe("BOSS_SheepBall").ok)
+assert(pending.service:status().spawnRequestCount == 1)
+assert(pending.service:force_timeout(id).ok)
+assert(own.destroyCalls == 1 and not twin.destroyCalls)
+assert(pending.service:unbind_world("already-closed").ok)
+assert(own.destroyCalls == 1 and not twin.destroyCalls)
+
+-- A second UE4SS wrapper with the same live address can still settle it.
+local wrappers = create_runtime()
+assert(wrappers.service:force_open(id).ok)
+local second = valid_object("OtherWrapper")
+function second:GetAddress() return 789 end
+wrappers.actors[id].GetAddress = second.GetAddress
+assert(wrappers.service:observe_death(second).ok)
+
+-- Unload cannot switch to a different actor after the original went away.
+local replaced = create_runtime()
+assert(replaced.service:force_open(id).ok)
+replaced.actors[id].destroyed = true
+replaced.handles[id].actor = twin
+assert(replaced.service:unbind_world("replaced").ok)
+assert(not twin.destroyCalls)
+
+-- An unexpected class returned before resolution is left alone, including
+-- when a delayed callback runs after unload.
+for _, before_unload in ipairs({ true, false }) do
+    local mismatched = create_runtime({ deferScheduled = true })
+    assert(mismatched.service:force_open(id).ok)
+    mismatched.handles[id].actor = outsiders[1]
+    if before_unload then mismatched.flushScheduled() end
+    assert(mismatched.service:unbind_world("mismatched").ok)
+    mismatched.flushScheduled()
+    assert(not outsiders[1].destroyCalls)
+    assert(mismatched.service:status().spawnConfirmedCount == 0)
+end
 
 local timeout_runtime = create_runtime()
 assert(timeout_runtime.service:force_open(
@@ -356,4 +456,4 @@ assert(rebound_runtime.service:status().activeRecordCount == 1)
 assert(rebound_runtime.bus:status().pendingDeliveryCount == 0)
 
 assert(#capture_runtime.notifications >= 3)
-print("PASS B7 native unique-Pal production activates five verified Build-24575825 Boss bindings, opens real scheduled windows, resolves exact actors, applies raid-slab balance with QA one-HP death-hook preparation, destroys non-active Pal Boss actors at native initialization, and confirms capture, defeat, timeout, cleanup, and generation fencing")
+print("PASS B7 native Boss hooks preserve external Bosses, bind exact event actors, and isolate capture, defeat, timeout, cleanup and world changes")
